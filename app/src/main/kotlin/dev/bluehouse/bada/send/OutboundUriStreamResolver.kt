@@ -321,26 +321,32 @@ internal class OutboundUriStreamResolver(
         ): Long? =
             input.use { source ->
                 FileOutputStream(target).use { out ->
-                    val buffer = ByteArray(SPOOL_BUFFER_BYTES)
-                    var total = 0L
-                    var exceededCap = false
-                    var reachedEof = false
-                    while (!reachedEof && !exceededCap) {
-                        val read = source.read(buffer)
-                        if (read < 0) {
-                            reachedEof = true
-                        } else if (read > 0) {
-                            total += read.toLong()
-                            if (total > maxBytes) {
-                                exceededCap = true
-                            } else {
-                                out.write(buffer, 0, read)
-                            }
-                        }
-                    }
-                    if (exceededCap) null else total
+                    copyStreamBounded(source, out, maxBytes)
                 }
             }
+
+        private fun copyStreamBounded(
+            source: InputStream,
+            out: FileOutputStream,
+            maxBytes: Long,
+        ): Long? {
+            val buffer = ByteArray(SPOOL_BUFFER_BYTES)
+            var total = 0L
+            var exceededCap = false
+            var reachedEof = false
+            while (!reachedEof && !exceededCap) {
+                val read = source.read(buffer)
+                when {
+                    read < 0 -> reachedEof = true
+                    read > 0 && total + read.toLong() > maxBytes -> exceededCap = true
+                    read > 0 -> {
+                        total += read.toLong()
+                        out.write(buffer, 0, read)
+                    }
+                }
+            }
+            return if (exceededCap) null else total
+        }
 
         internal fun drainStreamSize(openStream: () -> InputStream?): Long =
             runCatching {
