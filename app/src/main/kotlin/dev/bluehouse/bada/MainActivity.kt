@@ -539,13 +539,10 @@ class MainActivity : AppCompatActivity() {
         // #21 lands, the foreground service will re-check at start time
         // and surface a dismissible error instead of relaunching
         // onboarding from here.
-        if (!onboardingLaunched &&
-            !PermissionRequirements.allGranted(this) &&
-            (
-                !PermissionRequirements.onlyOptionalMissing(this) ||
-                    !PermissionRequirements.hasShownInitialOnboarding(this)
-            )
-        ) {
+        val shouldPromptOptional =
+            !PermissionRequirements.onlyOptionalMissing(this) ||
+                !PermissionRequirements.hasShownInitialOnboarding(this)
+        if (!onboardingLaunched && !PermissionRequirements.allGranted(this) && shouldPromptOptional) {
             PermissionRequirements.markInitialOnboardingShown(this)
             onboardingLaunched = true
             startActivity(Intent(this, PermissionsOnboardingActivity::class.java))

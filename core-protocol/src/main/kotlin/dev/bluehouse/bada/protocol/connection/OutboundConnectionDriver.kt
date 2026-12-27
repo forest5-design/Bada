@@ -495,15 +495,16 @@ internal class OutboundConnectionDriver(
             return emptySet()
         }
         val supported = mediumRegistry.supportedMediumsForCurrentTransport(currentMedium)
-        if (Medium.WIFI_DIRECT in supported) {
-            return setOf(Medium.WIFI_DIRECT)
-        }
-        return buildSet {
-            if (isWifiLanClientUpgradeSupported()) {
-                add(Medium.WIFI_LAN)
-            }
-            if (currentMedium.isBleBased() && Medium.BLUETOOTH in supported) {
-                add(Medium.BLUETOOTH)
+        return if (Medium.WIFI_DIRECT in supported) {
+            setOf(Medium.WIFI_DIRECT)
+        } else {
+            buildSet {
+                if (isWifiLanClientUpgradeSupported()) {
+                    add(Medium.WIFI_LAN)
+                }
+                if (currentMedium.isBleBased() && Medium.BLUETOOTH in supported) {
+                    add(Medium.BLUETOOTH)
+                }
             }
         }
     }
@@ -1167,15 +1168,11 @@ internal class OutboundConnectionDriver(
         // Also covers a mid-loop upgrade that landed on another Wi-Fi
         // medium (e.g. WIFI_HOTSPOT / WIFI_LAN): payloads are already off
         // the low-bandwidth bootstrap, so don't stall soliciting again.
-        if (currentMedium.isHighBandwidthWifiMedium() ||
-            !(currentMedium.isBleBased() || currentMedium == Medium.BLUETOOTH)
-        ) {
+        if (!currentMedium.isLowBandwidthBootstrap()) {
             return PayloadChannelSelection.Ready(channel, currentMedium, currentWifiFrequencyMhz)
         }
-        if ((upgradeRequired || currentMedium.isBleBased()) &&
-            upgradeRequestSentAtMillis == null &&
-            requestedMediums.isNotEmpty()
-        ) {
+        val preferEnsureSolicit = upgradeRequired || currentMedium.isBleBased()
+        if (preferEnsureSolicit && upgradeRequestSentAtMillis == null && requestedMediums.isNotEmpty()) {
             channel.sendOfflineFrame(
                 BandwidthUpgradeFrames.upgradePathRequest(requestedMediums, wifiCapabilities),
             )
@@ -1185,7 +1182,7 @@ internal class OutboundConnectionDriver(
         // upgrade loop started; re-requesting here could make the receiver
         // tear down and recreate a group that is already being offered.
         val offerTimeoutMillis =
-            if (upgradeRequired || currentMedium.isBleBased()) {
+            if (preferEnsureSolicit) {
                 BLE_WIFI_DIRECT_UPGRADE_TIMEOUT_MILLIS
             } else {
                 bluetoothOfferWaitMillis(upgradeRequestSentAtMillis)
@@ -2299,6 +2296,8 @@ internal class OutboundConnectionDriver(
     }
 
     private fun Medium.isBleBased(): Boolean = this == Medium.BLE || this == Medium.BLE_L2CAP
+
+    private fun Medium.isLowBandwidthBootstrap(): Boolean = isBleBased() || this == Medium.BLUETOOTH
 
     private fun Medium.isLowBandwidthPayloadMedium(): Boolean =
         this == Medium.BLUETOOTH || this == Medium.BLE_L2CAP || this == Medium.BLE

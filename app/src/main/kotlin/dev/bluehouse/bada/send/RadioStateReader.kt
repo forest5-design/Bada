@@ -36,13 +36,15 @@ internal class RadioStateReader(
 
     /** `true` when an active or underlying network is a Wi-Fi or bridged Ethernet LAN connection. */
     fun isWifiConnected(): Boolean {
-        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
+        val cm =
+            context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return false
         val activeCaps = cm.getNetworkCapabilities(cm.activeNetwork)
-        if (activeCaps?.hasLanTransport() == true) return true
         @Suppress("DEPRECATION")
-        return cm.allNetworks.any { network ->
-            cm.getNetworkCapabilities(network)?.hasLanTransport() == true
-        }
+        return activeCaps?.hasLanTransport() == true ||
+            cm.allNetworks.any { network ->
+                cm.getNetworkCapabilities(network)?.hasLanTransport() == true
+            }
     }
 
     private fun NetworkCapabilities.hasLanTransport(): Boolean =

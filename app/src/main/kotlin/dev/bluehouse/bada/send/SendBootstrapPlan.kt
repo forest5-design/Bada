@@ -215,17 +215,10 @@ internal data class SendBootstrapPlan(
 
         private fun lanRoutes(peer: NearbyPeer): List<NearbyPeerRoute.Lan> {
             val lan = peer.lanEndpoint?.takeIf { peer.endpointInfo != null } ?: return emptyList()
-            val dialable = lan.dialableAddresses()
-            if (dialable.isNotEmpty()) {
-                return dialable.map { address ->
-                    NearbyPeerRoute.Lan(address = address, port = lan.port)
-                }
+            val addresses = lan.dialableAddresses().ifEmpty { listOfNotNull(lan.primaryAddress()) }
+            return addresses.map { address ->
+                NearbyPeerRoute.Lan(address = address, port = lan.port)
             }
-            return listOfNotNull(
-                lan.primaryAddress()?.let { address ->
-                    NearbyPeerRoute.Lan(address = address, port = lan.port)
-                },
-            )
         }
 
         private fun lanRejection(peer: NearbyPeer): String {

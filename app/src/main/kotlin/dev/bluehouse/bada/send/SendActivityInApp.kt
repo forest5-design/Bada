@@ -969,21 +969,25 @@ public class SendActivityInApp : AppCompatActivity() {
             "pre-connect: peer=${peer.stableId} has no LAN endpoint while LAN is active; " +
                 "probing mDNS for ${PRE_CONNECT_LAN_GRACE_MS}ms",
         )
-        val lateLan = peerPickerController.reresolveLan(peer, PRE_CONNECT_LAN_GRACE_MS) ?: return peer
-        logOutboundDiagnostic(
-            "pre-connect: resolved late LAN route ${lateLan.address.hostAddress}:${lateLan.port}",
-        )
-        val updated =
-            peer.copy(
-                lanEndpoint =
-                    NearbyPeer.LanEndpoint(
-                        instanceNames = emptySet(),
-                        addresses = listOf(lateLan.address),
-                        port = lateLan.port,
-                    ),
+        val lateLan = peerPickerController.reresolveLan(peer, PRE_CONNECT_LAN_GRACE_MS)
+        return if (lateLan == null) {
+            peer
+        } else {
+            logOutboundDiagnostic(
+                "pre-connect: resolved late LAN route ${lateLan.address.hostAddress}:${lateLan.port}",
             )
-        binding.sendStatusMessage.text = SendBootstrapPlan.forRoute(updated, lateLan).subtitle
-        return updated
+            val updated =
+                peer.copy(
+                    lanEndpoint =
+                        NearbyPeer.LanEndpoint(
+                            instanceNames = emptySet(),
+                            addresses = listOf(lateLan.address),
+                            port = lateLan.port,
+                        ),
+                )
+            binding.sendStatusMessage.text = SendBootstrapPlan.forRoute(updated, lateLan).subtitle
+            updated
+        }
     }
 
     /**
