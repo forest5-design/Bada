@@ -47,6 +47,7 @@ import android.util.Log
 import androidx.annotation.RequiresApi
 import androidx.annotation.RequiresPermission
 import androidx.core.content.ContextCompat
+import dev.bluehouse.bada.discovery.medium.RuntimeEnvironmentDetector
 import dev.bluehouse.bada.protocol.medium.Medium
 import dev.bluehouse.bada.protocol.medium.MediumProvider
 import dev.bluehouse.bada.protocol.medium.UpgradePathCredentials
@@ -346,6 +347,7 @@ public class AndroidWifiAwareSupport(
 
     override fun isAvailable(): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
+        if (RuntimeEnvironmentDetector.isCompatibilityContainer()) return false
         val pm = context.packageManager
         if (!pm.hasSystemFeature(PackageManager.FEATURE_WIFI_AWARE)) return false
         val mgr =

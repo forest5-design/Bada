@@ -174,8 +174,12 @@ public data class NearbyPeer(
         val addresses: List<InetAddress>,
         val port: Int,
     ) {
+        public fun dialableAddresses(): List<InetAddress> = prioritizeLanAddresses(addresses)
+
         public fun primaryAddress(): InetAddress? =
-            addresses.firstOrNull { !it.isLoopbackAddress } ?: addresses.firstOrNull()
+            dialableAddresses().firstOrNull()
+                ?: addresses.firstOrNull { !it.isLoopbackAddress }
+                ?: addresses.firstOrNull()
     }
 
     /**

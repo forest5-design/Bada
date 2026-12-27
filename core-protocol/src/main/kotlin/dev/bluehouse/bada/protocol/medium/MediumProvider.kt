@@ -77,6 +77,14 @@ public interface MediumProvider {
     public fun isSupported(): Boolean
 
     /**
+     * Returns true when this provider can adopt client-side upgrade offers
+     * (`UPGRADE_PATH_AVAILABLE`) for [medium] even when the current session
+     * bootstrapped on a different medium (for example, adopting a receiver's
+     * `WIFI_LAN` TCP socket offer after a BLE or Bluetooth handshake).
+     */
+    public fun supportsClientUpgrade(): Boolean = false
+
+    /**
      * **Server role.** Stand up the medium and produce the credentials
      * the peer needs to connect.
      *

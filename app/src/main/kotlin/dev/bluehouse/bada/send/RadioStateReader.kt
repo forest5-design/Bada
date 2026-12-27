@@ -18,9 +18,12 @@ import android.net.NetworkCapabilities
  *   does NOT require BLUETOOTH_CONNECT — no new permission is added. A
  *   null adapter (device has no BT hardware) is treated as "not enabled".
  *
- * - **Wi-Fi**: [ConnectivityManager.getNetworkCapabilities] with
- *   [NetworkCapabilities.TRANSPORT_WIFI] requires only ACCESS_NETWORK_STATE,
- *   which is already declared in the manifest.
+ * - **Wi-Fi / LAN**: [ConnectivityManager.getNetworkCapabilities] with
+ *   [NetworkCapabilities.TRANSPORT_WIFI] or
+ *   [NetworkCapabilities.TRANSPORT_ETHERNET] (used by Android compatibility
+ *   containers such as DroiTong / EasyAbroad on HarmonyOS NEXT to bridge
+ *   the host's Wi-Fi network) requires only ACCESS_NETWORK_STATE, which
+ *   is already declared in the manifest.
  */
 internal class RadioStateReader(
     private val context: Context,
@@ -31,10 +34,18 @@ internal class RadioStateReader(
         return manager?.adapter?.isEnabled == true
     }
 
-    /** `true` when the active network is a Wi-Fi connection. */
+    /** `true` when an active or underlying network is a Wi-Fi or bridged Ethernet LAN connection. */
     fun isWifiConnected(): Boolean {
-        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-        val caps = cm?.getNetworkCapabilities(cm.activeNetwork)
-        return caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
+        val activeCaps = cm.getNetworkCapabilities(cm.activeNetwork)
+        if (activeCaps?.hasLanTransport() == true) return true
+        @Suppress("DEPRECATION")
+        return cm.allNetworks.any { network ->
+            cm.getNetworkCapabilities(network)?.hasLanTransport() == true
+        }
     }
+
+    private fun NetworkCapabilities.hasLanTransport(): Boolean =
+        hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+            hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
 }

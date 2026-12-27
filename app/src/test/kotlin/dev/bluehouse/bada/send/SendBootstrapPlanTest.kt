@@ -275,6 +275,35 @@ class SendBootstrapPlanTest {
         assertTrue(plan.failureReason!!.contains("no shared Wi-Fi LAN route"))
     }
 
+    @Test
+    fun `viable routes prioritize IPv4 LAN ahead of global IPv6 and drop unscoped link-local IPv6`() {
+        val unscopedLinkLocal = InetAddress.getByName("fe80::abcd")
+        val globalIpv6 = InetAddress.getByName("240e:100::42")
+        val ipv4 = InetAddress.getByName("192.168.1.42")
+        val base = peer(bleAddress = "AA:BB:CC:DD:EE:FF", blePsm = 0x1234)
+        val multiAddrPeer =
+            base.copy(
+                lanEndpoint =
+                    NearbyPeer.LanEndpoint(
+                        instanceNames = setOf("ABCD"),
+                        addresses = listOf(unscopedLinkLocal, globalIpv6, ipv4),
+                        port = 7654,
+                    ),
+            )
+
+        val routes = SendBootstrapPlan.viableRoutes(multiAddrPeer)
+
+        assertEquals(
+            listOf(
+                NearbyPeerRoute.Lan(ipv4, 7654),
+                NearbyPeerRoute.Lan(globalIpv6, 7654),
+                NearbyPeerRoute.BleL2cap("AA:BB:CC:DD:EE:FF", 0x1234),
+                NearbyPeerRoute.BleGatt("AA:BB:CC:DD:EE:FF"),
+            ),
+            routes,
+        )
+    }
+
     @Suppress("LongParameterList")
     private fun peer(
         lanAddress: String? = null,

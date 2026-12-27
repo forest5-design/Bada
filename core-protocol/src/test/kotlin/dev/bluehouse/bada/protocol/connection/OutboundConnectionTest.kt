@@ -2614,6 +2614,126 @@ class OutboundConnectionTest {
             }
         }
 
+    @Test
+    fun `preconnected BLE bootstrap falls back to Bluetooth upgrade when Wi-Fi Direct is unavailable`() =
+        runBlocking {
+            withTimeout(WALLCLOCK_TIMEOUT_MS) {
+                val (client, server) = connectedSocketPair()
+                val factory = InMemoryFactory()
+                val bluetoothUpgradePair = LoopbackUpgradePair(Medium.BLUETOOTH)
+                val ladder = MediumLadder(listOf(Medium.BLUETOOTH, Medium.WIFI_LAN, Medium.BLE))
+                val outbound =
+                    OutboundConnection(
+                        transport = client.asConnectedTransport(Medium.BLE),
+                        secureRandom = SecureRandom("outbound-ble-fallback-bt".toByteArray()),
+                        mediumRegistry =
+                            MediumRegistry(
+                                providers =
+                                    listOf(
+                                        MediumRegistry.DefaultWifiLan.providerFor(Medium.WIFI_LAN)!!,
+                                        bluetoothUpgradePair.clientProvider,
+                                        SupportedProvider(Medium.BLE),
+                                    ),
+                                ladder = ladder,
+                            ),
+                    )
+                // 160 KiB exercises multi-chunk streaming with the 64 KiB low-bandwidth chunk size.
+                val fileBytes = ByteArray(160 * 1024) { ((it * 17) and 0xFF).toByte() }
+                val payloadId = 0x6201L
+                val files = listOf(bytesSource("container-bt-fallback.bin", fileBytes, payloadId))
+
+                try {
+                    coroutineScope {
+                        val outboundJob = async { outbound.run(files) }
+                        val inbound =
+                            InboundConnection(
+                                transport = server.asConnectedTransport(Medium.BLE),
+                                secureRandom = SecureRandom("inbound-ble-fallback-bt".toByteArray()),
+                                mediumRegistry =
+                                    MediumRegistry(
+                                        providers =
+                                            listOf(
+                                                MediumRegistry.DefaultWifiLan.providerFor(Medium.WIFI_LAN)!!,
+                                                bluetoothUpgradePair.serverProvider,
+                                                SupportedProvider(Medium.BLE),
+                                            ),
+                                        ladder = ladder,
+                                    ),
+                            )
+
+                        launch {
+                            inbound.state.first { it is InboundConnectionState.WaitingForUserConsent }
+                            inbound.submitUserConsent(accepted = true)
+                        }
+
+                        val inboundResult = inbound.run(factory)
+                        val outboundResult = outboundJob.await()
+
+                        assertThat(outboundResult).isEqualTo(OutboundResult.Completed)
+                        assertThat(inboundResult).isInstanceOf(InboundResult.Completed::class.java)
+                        assertThat(outbound.activeMedium.value).isEqualTo(Medium.BLUETOOTH)
+                    }
+
+                    assertThat(factory.output[payloadId]?.toByteArray()).isEqualTo(fileBytes)
+                } finally {
+                    bluetoothUpgradePair.close()
+                }
+            }
+        }
+
+    @Test
+    fun `preconnected BLE GATT bootstrap fails cleanly before file payload when no upgrade medium exists`() =
+        runBlocking {
+            withTimeout(WALLCLOCK_TIMEOUT_MS) {
+                val (client, server) = connectedSocketPair()
+                val factory = InMemoryFactory()
+                val outbound =
+                    OutboundConnection(
+                        transport = client.asConnectedTransport(Medium.BLE),
+                        secureRandom = SecureRandom("outbound-ble-no-upgrade-medium".toByteArray()),
+                        mediumRegistry =
+                            MediumRegistry(
+                                providers = listOf(SupportedProvider(Medium.BLE)),
+                                ladder = MediumLadder(listOf(Medium.BLE)),
+                            ),
+                    )
+                val inbound =
+                    InboundConnection(
+                        transport = server.asConnectedTransport(Medium.BLE),
+                        secureRandom = SecureRandom("inbound-ble-no-upgrade-medium".toByteArray()),
+                        mediumRegistry =
+                            MediumRegistry(
+                                providers = listOf(SupportedProvider(Medium.BLE)),
+                                ladder = MediumLadder(listOf(Medium.BLE)),
+                            ),
+                    )
+                val files = listOf(bytesSource("ble-raw-blocked.bin", ByteArray(1024), 0x6202L))
+
+                coroutineScope {
+                    val outboundJob = async { outbound.run(files) }
+                    val inboundJob = async { inbound.run(factory) }
+
+                    val consentJob =
+                        launch {
+                            inbound.state.first { it is InboundConnectionState.WaitingForUserConsent }
+                            inbound.submitUserConsent(accepted = true)
+                        }
+
+                    val outboundResult = outboundJob.await()
+                    assertThat(outboundResult).isInstanceOf(OutboundResult.Failed::class.java)
+                    assertThat((outboundResult as OutboundResult.Failed).reason)
+                        .contains("Bandwidth upgrade was required before file payload streaming over BLE GATT")
+
+                    consentJob.cancel()
+                    inbound.cancel()
+                    withTimeoutOrNull(5_000) { runCatching { inboundJob.await() } }
+                    inboundJob.cancel()
+                }
+
+                assertThat(factory.output).isEmpty()
+            }
+        }
+
     /**
      * Whether [OutboundConnectionState] is one of the four terminal
      * variants. Hoisted to a helper so test predicates do not trip

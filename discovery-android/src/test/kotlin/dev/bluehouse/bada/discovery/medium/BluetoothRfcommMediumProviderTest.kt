@@ -105,24 +105,39 @@ class BluetoothRfcommMediumProviderTest {
         }
 
     @Test
-    fun `adoptUpgrade rejects malformed service UUID`() =
+    fun `adoptUpgrade derives deterministic type-3 UUID from Nearby service_name string`() =
         runTest {
-            // Simulate a peer (or a corrupted decode path) handing us a
-            // non-UUID string in serviceUuid. The adopt path must drop
-            // it gracefully so the orchestrator can fall through to
-            // UPGRADE_FAILURE on the wire.
-            val provider = providerWith(FakeBluetoothIo(available = true))
-            // Build the credentials object directly so we can stuff a
-            // non-UUID string past the constructor's "must not be empty"
-            // guard. The proto decode path already rejects malformed
-            // MAC bytes before constructing this; serviceUuid is only
-            // validated by parse-time consumers like adoptUpgrade.
-            val malformed =
+            // Stock Google Nearby Connections receivers publish an opaque
+            // service_name (e.g. "NearbySharing-upgrade") in
+            // BluetoothCredentials rather than a literal 8-4-4-4-12 UUID and
+            // derive the SDP UUID via UUID.nameUUIDFromBytes on Android.
+            val io = FakeBluetoothIo(connectError = IOException("stop after recording call"))
+            val provider = providerWith(io)
+            val stockCreds =
                 UpgradePathCredentials.Bluetooth(
                     macAddress = byteArrayOf(0x01, 0x02, 0x03, 0x04, 0x05, 0x06),
-                    serviceUuid = "not-a-uuid",
+                    serviceUuid = "NearbySharing-upgrade",
                 )
-            assertThat(provider.adoptUpgrade(malformed)).isNull()
+
+            assertThat(provider.adoptUpgrade(stockCreds)).isNull()
+            assertThat(io.lastConnectMac).isEqualTo("01:02:03:04:05:06")
+            assertThat(io.lastConnectUuid)
+                .isEqualTo(UUID.nameUUIDFromBytes("NearbySharing-upgrade".toByteArray(Charsets.UTF_8)))
+        }
+
+    @Test
+    fun `adoptUpgrade rejects whitespace-only service identifier`() =
+        runTest {
+            val io = FakeBluetoothIo(available = true)
+            val provider = providerWith(io)
+            val blankService =
+                UpgradePathCredentials.Bluetooth(
+                    macAddress = byteArrayOf(0x01, 0x02, 0x03, 0x04, 0x05, 0x06),
+                    serviceUuid = "   ",
+                )
+
+            assertThat(provider.adoptUpgrade(blankService)).isNull()
+            assertThat(io.lastConnectMac).isNull()
         }
 
     @Test

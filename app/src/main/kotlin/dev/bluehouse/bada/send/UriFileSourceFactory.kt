@@ -325,23 +325,36 @@ internal class ContentResolverMetadataReader(
      * then tries the document column and the file descriptor.
      */
     private fun readCursorColumns(uri: Uri): CursorMetadata {
-        var displayName: String? = null
-        var size: Long = -1L
-        var lastModifiedSeconds: Long = 0L
-        // ContentResolver.query: (uri, projection, selection, selectionArgs, sortOrder).
-        // Selection / args / order are unused — we only need the
-        // projection columns for the single referenced URI.
-        contentResolver
-            .query(uri, PROJECTION, null, null, null)
-            ?.use { cursor: Cursor ->
-                if (cursor.moveToFirst()) {
-                    displayName = readDisplayName(cursor)
-                    size = readSize(cursor)
-                    lastModifiedSeconds = readLastModifiedSeconds(cursor)
-                }
-            }
-        return CursorMetadata(displayName, size, lastModifiedSeconds)
+        val primary = queryCursorColumns(uri, PROJECTION, includeDateModified = true)
+        if (primary != null) return primary
+        return queryCursorColumns(uri, SAFE_OPENABLE_PROJECTION, includeDateModified = false)
+            ?: CursorMetadata(displayName = null, size = -1L, lastModifiedSeconds = 0L)
     }
+
+    private fun queryCursorColumns(
+        uri: Uri,
+        projection: Array<String>,
+        includeDateModified: Boolean,
+    ): CursorMetadata? =
+        runCatching {
+            var displayName: String? = null
+            var size: Long = -1L
+            var lastModifiedSeconds: Long = 0L
+            contentResolver
+                .query(uri, projection, null, null, null)
+                ?.use { cursor: Cursor ->
+                    if (cursor.moveToFirst()) {
+                        displayName = readDisplayName(cursor)
+                        size = readSize(cursor)
+                        if (includeDateModified) {
+                            lastModifiedSeconds = readLastModifiedSeconds(cursor)
+                        }
+                    }
+                }
+            CursorMetadata(displayName, size, lastModifiedSeconds)
+        }.onFailure { e ->
+            Log.e(TAG, "URI cursor query failed uri=$uri cols=${projection.contentToString()}: ${e.message}", e)
+        }.getOrNull()
 
     private fun readDisplayName(cursor: Cursor): String? {
         val index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
@@ -356,6 +369,7 @@ internal class ContentResolverMetadataReader(
         return cursor.getLong(index)
     }
 
+    @Suppress("ReturnCount")
     private fun resolveSize(
         uri: Uri,
         cursorSize: Long,
@@ -363,19 +377,55 @@ internal class ContentResolverMetadataReader(
         if (cursorSize > 0L) return cursorSize
 
         val descriptorSize = readDescriptorSize(uri)
+        if (descriptorSize > 0L) {
+            Log.e(
+                TAG,
+                "URI size resolved via descriptor uri=$uri cursorSize=$cursorSize descriptorSize=$descriptorSize",
+            )
+            return descriptorSize
+        }
+
+        // Cross-container pipe / virtual providers (e.g. HarmonyOS NEXT host
+        // storage bridged into DroiTong / EasyAbroad) can return unknown (-1)
+        // or 0 for both OpenableColumns.SIZE and fstat on a pipe FD. Drain a
+        // probe stream once to measure the true byte count so Quick Share
+        // does not announce a 0-byte payload.
+        val streamSize = readStreamSize(uri)
         val resolvedSize =
             when {
-                descriptorSize > 0L -> descriptorSize
+                streamSize > 0L -> streamSize
+                descriptorSize >= 0L -> descriptorSize
                 cursorSize >= 0L -> cursorSize
                 else -> -1L
             }
         Log.e(
             TAG,
             "URI size resolved uri=$uri cursorSize=$cursorSize " +
-                "descriptorSize=$descriptorSize resolvedSize=$resolvedSize",
+                "descriptorSize=$descriptorSize streamSize=$streamSize resolvedSize=$resolvedSize",
         )
         return resolvedSize
     }
+
+    private fun readStreamSize(uri: Uri): Long =
+        runCatching {
+            contentResolver.openInputStream(uri)?.use { input ->
+                val scratch = ByteArray(STREAM_PROBE_BUFFER_BYTES)
+                var total = 0L
+                var reachedEof = false
+                while (!reachedEof && total < MAX_STREAM_PROBE_BYTES) {
+                    val read = input.read(scratch)
+                    if (read < 0) {
+                        reachedEof = true
+                    } else if (read > 0) {
+                        total += read.toLong()
+                    }
+                }
+                total
+            } ?: -1L
+        }.getOrElse { e ->
+            Log.e(TAG, "URI stream size probe failed uri=$uri: ${e.message}", e)
+            -1L
+        }
 
     private fun readDescriptorSize(uri: Uri): Long =
         runCatching {
@@ -419,12 +469,20 @@ internal class ContentResolverMetadataReader(
     private companion object {
         const val TAG: String = "BadaOutbound"
         const val READ_MODE: String = "r"
+        private const val STREAM_PROBE_BUFFER_BYTES: Int = 64 * 1024
+        private const val MAX_STREAM_PROBE_BYTES: Long = 4L * 1024L * 1024L * 1024L
 
         val PROJECTION =
             arrayOf(
                 OpenableColumns.DISPLAY_NAME,
                 OpenableColumns.SIZE,
                 MediaStore.MediaColumns.DATE_MODIFIED,
+            )
+
+        val SAFE_OPENABLE_PROJECTION =
+            arrayOf(
+                OpenableColumns.DISPLAY_NAME,
+                OpenableColumns.SIZE,
             )
 
         val DOCUMENT_PROJECTION = arrayOf(DocumentsContract.Document.COLUMN_LAST_MODIFIED)

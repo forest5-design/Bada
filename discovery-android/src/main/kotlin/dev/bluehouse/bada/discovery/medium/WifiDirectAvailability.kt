@@ -8,9 +8,11 @@ package dev.bluehouse.bada.discovery.medium
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.net.wifi.WifiManager
 import android.net.wifi.p2p.WifiP2pManager
 import android.os.Build
 import androidx.core.content.ContextCompat
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Capability + permission probe for the Wi-Fi Direct medium (#49).
@@ -61,8 +63,11 @@ public interface WifiDirectAvailability {
     ) : WifiDirectAvailability {
         @Suppress("ReturnCount") // One guard per capability gate; flattening obscures which check failed.
         override fun isSupported(): Boolean {
+            if (isRuntimeMarkedUnsupported()) return false
+            if (RuntimeEnvironmentDetector.isCompatibilityContainer()) return false
             if (!hasWifiDirectFeature()) return false
             if (!hasWifiP2pManager()) return false
+            if (!hasWifiManagerP2pSupport()) return false
             if (!hasNearbyWifiPermission()) return false
             return true
         }
@@ -71,6 +76,11 @@ public interface WifiDirectAvailability {
             context.packageManager.hasSystemFeature(PackageManager.FEATURE_WIFI_DIRECT)
 
         private fun hasWifiP2pManager(): Boolean = context.getSystemService(Context.WIFI_P2P_SERVICE) is WifiP2pManager
+
+        private fun hasWifiManagerP2pSupport(): Boolean {
+            val wifiManager = context.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return true
+            return runCatching { !wifiManager.isWifiEnabled || wifiManager.isP2pSupported }.getOrDefault(true)
+        }
 
         /**
          * Runtime-permission check. The required permission flips at API
@@ -91,5 +101,22 @@ public interface WifiDirectAvailability {
             return ContextCompat.checkSelfPermission(context, permission) ==
                 PackageManager.PERMISSION_GRANTED
         }
+    }
+
+    public companion object {
+        private val runtimeUnsupported: AtomicBoolean = AtomicBoolean(false)
+
+        /**
+         * Latch Wi-Fi Direct as unsupported for the lifetime of this process
+         * when `WifiP2pManager.initialize` returns `null` (broken / missing
+         * P2P HAL in a virtualized or stripped ROM).
+         */
+        @JvmStatic
+        public fun markRuntimeUnsupported() {
+            runtimeUnsupported.set(true)
+        }
+
+        @JvmStatic
+        public fun isRuntimeMarkedUnsupported(): Boolean = runtimeUnsupported.get()
     }
 }

@@ -44,6 +44,14 @@ public object PayloadTransferEncoder {
     public const val DEFAULT_FILE_CHUNK_SIZE: Int = 512 * 1024
 
     /**
+     * Smaller chunk size used when streaming FILE payloads over low-bandwidth
+     * Bluetooth / BLE L2CAP links. Avoids multi-second stalls per frame on
+     * ~150 KB/s radios and prevents IPC buffer saturation inside virtualized
+     * Bluetooth bridges (e.g. HarmonyOS NEXT compatibility containers).
+     */
+    public const val LOW_BANDWIDTH_FILE_CHUNK_SIZE: Int = 64 * 1024
+
+    /**
      * Encode an outbound BYTES payload.
      *
      * Returns exactly **two** `OfflineFrame`s per the Android Quick Share

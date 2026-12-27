@@ -250,11 +250,10 @@ public class BluetoothRfcommMediumProvider internal constructor(
                 return@withContext null
             }
             val uuid =
-                runCatching { UUID.fromString(credentials.serviceUuid) }
-                    .getOrElse {
-                        Log.w(TAG, "adoptUpgrade: malformed service UUID '${credentials.serviceUuid}'", it)
-                        return@withContext null
-                    }
+                resolveServiceUuid(credentials.serviceUuid) ?: run {
+                    Log.w(TAG, "adoptUpgrade: blank service identifier '${credentials.serviceUuid}'")
+                    return@withContext null
+                }
             val macString = credentials.macAddressString()
             val socket =
                 try {
@@ -457,6 +456,24 @@ public class BluetoothRfcommMediumProvider internal constructor(
          * thread.
          */
         internal const val ACCEPT_TIMEOUT_MILLIS: Int = 30_000
+
+        /**
+         * Resolve an RFCOMM SDP UUID from `BluetoothCredentials.service_name`.
+         *
+         * Bada receivers publish a literal canonical UUID string, whereas stock
+         * Google Nearby Connections (`BluetoothBwuHandler`) publishes an opaque
+         * service name (e.g. `"NearbySharing-upgrade"`) and maps it onto a
+         * deterministic Type-3 name-based UUID on Android (`UUID.nameUUIDFromBytes`).
+         * Supporting both lets Bada adopt Bluetooth RFCOMM upgrade offers from
+         * stock Android receivers when Wi-Fi Direct is unavailable.
+         */
+        @JvmStatic
+        internal fun resolveServiceUuid(serviceNameOrUuid: String): UUID? {
+            val trimmed = serviceNameOrUuid.trim()
+            if (trimmed.isEmpty()) return null
+            return runCatching { UUID.fromString(trimmed) }
+                .getOrElse { UUID.nameUUIDFromBytes(trimmed.toByteArray(Charsets.UTF_8)) }
+        }
     }
 }
 

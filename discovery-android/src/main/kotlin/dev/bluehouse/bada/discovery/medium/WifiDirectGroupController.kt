@@ -96,6 +96,7 @@ internal class WifiDirectGroupController(
         val channel =
             manager.initialize(context, Looper.getMainLooper(), null) ?: run {
                 Log.w(TAG, "WifiP2pManager.initialize returned null — Wi-Fi Direct unavailable")
+                WifiDirectAvailability.markRuntimeUnsupported()
                 return null
             }
         val connectionChanged = registerConnectionChangedReceiver()
@@ -297,6 +298,7 @@ internal class WifiDirectGroupController(
         val channel =
             manager.initialize(context, Looper.getMainLooper(), null) ?: run {
                 Log.w(TAG, "WifiP2pManager.initialize returned null on the sender side")
+                WifiDirectAvailability.markRuntimeUnsupported()
                 return null
             }
         val connectionChanged = registerConnectionChangedReceiver()
@@ -338,6 +340,7 @@ internal class WifiDirectGroupController(
                     // try to surface a PIN prompt.
                     wps.setup = WpsInfo.PBC
                 }
+        primeP2pChannel(channel)
         val connectOk =
             awaitActionListener("connect") { listener ->
                 manager.connect(channel, config, listener)

@@ -33,6 +33,7 @@ import android.view.WindowManager
 import android.view.animation.AccelerateInterpolator
 import android.view.animation.OvershootInterpolator
 import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.isVisible
 import androidx.lifecycle.lifecycleScope
@@ -54,6 +55,7 @@ import dev.bluehouse.bada.discovery.wifi.AndroidWifiCapabilities
 import dev.bluehouse.bada.nfc.BadaTapReader
 import dev.bluehouse.bada.nfc.NfcLinkHolder
 import dev.bluehouse.bada.nfc.NfcTapDiagnosticsPreferences
+import dev.bluehouse.bada.onboarding.PermissionRequirements
 import dev.bluehouse.bada.protocol.connection.CancelCause
 import dev.bluehouse.bada.protocol.connection.FileSource
 import dev.bluehouse.bada.protocol.connection.OutboundConnection
@@ -224,6 +226,20 @@ public class SendActivityInApp : AppCompatActivity() {
      * file to preview).
      */
     private var sentImagePreviewUri: Uri? = null
+    private var sendPermissionsRequested: Boolean = false
+
+    private val sendPermissionsLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { results ->
+            if (isFinishing || isDestroyed) return@registerForActivityResult
+            val anyGranted = results.values.any { it }
+            logOutboundDiagnostic("permissions: send runtime prompt completed results=$results")
+            if (anyGranted) {
+                if (senderGattServer == null) {
+                    startSenderGattServer()
+                }
+                peerPickerController.start()
+            }
+        }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         AppThemes.applyTo(this) // Settings > Theme; must precede super.onCreate().
@@ -330,7 +346,17 @@ public class SendActivityInApp : AppCompatActivity() {
         binding.sendPayloadSummary.text = PayloadSummary.forPayload(this, files, texts)
         applyPayloadSize()
         binding.sendSubtitle.setText(R.string.send_subtitle_discovering)
+        requestMissingSendPermissionsIfNeeded()
         peerPickerController.start()
+    }
+
+    private fun requestMissingSendPermissionsIfNeeded() {
+        if (sendPermissionsRequested) return
+        val missing = PermissionRequirements.missingSendTransportPermissions(this)
+        if (missing.isEmpty()) return
+        sendPermissionsRequested = true
+        logOutboundDiagnostic("permissions: requesting missing transport permissions=$missing")
+        sendPermissionsLauncher.launch(missing.toTypedArray())
     }
 
     /**
@@ -849,7 +875,8 @@ public class SendActivityInApp : AppCompatActivity() {
         // original terminal so the user sees the actual reason.
         connectionJob =
             lifecycleScope.launch {
-                val routes = SendBootstrapPlan.viableRoutes(peer)
+                val resolvedPeer = maybeAwaitLateLanEndpoint(peer)
+                val routes = SendBootstrapPlan.viableRoutes(resolvedPeer)
                 if (routes.isEmpty()) {
                     renderTerminal(
                         getString(R.string.send_phase_failed),
@@ -865,8 +892,8 @@ public class SendActivityInApp : AppCompatActivity() {
                 // associated — so they get a Wi-Fi-readiness grace window
                 // instead of the one-shot-then-fallback loop. See
                 // [runTapConnectWithGrace].
-                if (isNfcTapPeer(peer)) {
-                    runTapConnectWithGrace(peer, plan, routes)
+                if (isNfcTapPeer(resolvedPeer)) {
+                    runTapConnectWithGrace(resolvedPeer, plan, routes)
                     return@launch
                 }
                 for ((index, route) in routes.withIndex()) {
@@ -875,7 +902,7 @@ public class SendActivityInApp : AppCompatActivity() {
                         if (index == 0 && primaryRoute == route) {
                             plan
                         } else {
-                            SendBootstrapPlan.forRoute(peer, route)
+                            SendBootstrapPlan.forRoute(resolvedPeer, route)
                         }
                     val isLastAttempt = index == routes.lastIndex
                     // Suppress the per-attempt terminal while another
@@ -894,7 +921,7 @@ public class SendActivityInApp : AppCompatActivity() {
                             "retry: attempting fallback route=$route after primary failed",
                         )
                     }
-                    val outcome = attemptRouteOutcome(peer, route, attemptPlan)
+                    val outcome = attemptRouteOutcome(resolvedPeer, route, attemptPlan)
                     pendingFallback = false
                     val shouldFallback =
                         !isLastAttempt &&
@@ -933,6 +960,31 @@ public class SendActivityInApp : AppCompatActivity() {
      * Wi-Fi-LAN-only and has no fallback route to cushion an early dial.
      */
     private fun isNfcTapPeer(peer: NearbyPeer): Boolean = peer.stableId.startsWith("nfc:")
+
+    private suspend fun maybeAwaitLateLanEndpoint(peer: NearbyPeer): NearbyPeer {
+        if (peer.lanEndpoint != null || isNfcTapPeer(peer) || !RadioStateReader(this).isWifiConnected()) {
+            return peer
+        }
+        logOutboundDiagnostic(
+            "pre-connect: peer=${peer.stableId} has no LAN endpoint while LAN is active; " +
+                "probing mDNS for ${PRE_CONNECT_LAN_GRACE_MS}ms",
+        )
+        val lateLan = peerPickerController.reresolveLan(peer, PRE_CONNECT_LAN_GRACE_MS) ?: return peer
+        logOutboundDiagnostic(
+            "pre-connect: resolved late LAN route ${lateLan.address.hostAddress}:${lateLan.port}",
+        )
+        val updated =
+            peer.copy(
+                lanEndpoint =
+                    NearbyPeer.LanEndpoint(
+                        instanceNames = emptySet(),
+                        addresses = listOf(lateLan.address),
+                        port = lateLan.port,
+                    ),
+            )
+        binding.sendStatusMessage.text = SendBootstrapPlan.forRoute(updated, lateLan).subtitle
+        return updated
+    }
 
     /**
      * WHAT THIS IS
@@ -2213,6 +2265,7 @@ public class SendActivityInApp : AppCompatActivity() {
          * the same endpoint to Wi-Fi LAN a beat later.
          */
         private const val QR_LAN_WAIT_GRACE_MS: Long = 5000L
+        private const val PRE_CONNECT_LAN_GRACE_MS: Long = 2000L
 
         /**
          * Total Wi-Fi-readiness grace window for an NFC-tapped peer's LAN dial

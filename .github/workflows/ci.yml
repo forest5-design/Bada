@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -60,3 +60,61 @@ jobs:
 
       - name: Assemble radio-helper debug APK
         run: ./gradlew :radio-helper:assembleDebug --stacktrace
+
+      - name: Prepare signing keystore for release APKs
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+          SECRET_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          SECRET_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          SECRET_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          keystore_path="$RUNNER_TEMP/ci-release.keystore"
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$SECRET_KEYSTORE_PASSWORD" ] && [ -n "$SECRET_KEY_ALIAS" ] && [ -n "$SECRET_KEY_PASSWORD" ]; then
+            printf '%s' "$KEYSTORE_B64" | base64 -d > "$keystore_path"
+            chmod 600 "$keystore_path"
+            {
+              printf 'KEYSTORE_FILE=%s\n' "$keystore_path"
+              printf 'KEYSTORE_PASSWORD=%s\n' "$SECRET_KEYSTORE_PASSWORD"
+              printf 'KEY_ALIAS=%s\n' "$SECRET_KEY_ALIAS"
+              printf 'KEY_PASSWORD=%s\n' "$SECRET_KEY_PASSWORD"
+            } >> "$GITHUB_ENV"
+          else
+            keytool -genkeypair \
+              -keystore "$keystore_path" \
+              -storetype PKCS12 \
+              -alias bada \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -storepass badaandroid \
+              -keypass badaandroid \
+              -dname "CN=Bada, O=Bada"
+            chmod 600 "$keystore_path"
+            {
+              printf 'KEYSTORE_FILE=%s\n' "$keystore_path"
+              printf 'KEYSTORE_PASSWORD=badaandroid\n'
+              printf 'KEY_ALIAS=bada\n'
+              printf 'KEY_PASSWORD=badaandroid\n'
+            } >> "$GITHUB_ENV"
+          fi
+
+      - name: Assemble signed release APKs (github + fdroid flavors)
+        run: ./gradlew :app:assembleGithubRelease :app:assembleFdroidRelease --stacktrace
+
+      - name: Clean up temporary keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/ci-release.keystore"
+
+      - name: Upload signed Release APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: bada-signed-release-apks
+          if-no-files-found: error
+          path: app/build/outputs/apk/*/release/*.apk
+
+      - name: Upload Debug APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: bada-debug-apks
+          if-no-files-found: error
+          path: app/build/outputs/apk/*/debug/*.apk

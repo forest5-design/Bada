@@ -189,4 +189,29 @@ internal object PermissionRequirements {
                 .toSet()
         return missing.all(optionalSet::contains)
     }
+
+    /**
+     * Missing discovery / transport permissions needed by the sender sheet
+     * (excludes `POST_NOTIFICATIONS` so share-sheet launches only prompt for
+     * radios actually used to find and connect to peers).
+     */
+    internal fun missingSendTransportPermissions(context: Context): List<String> =
+        missingPermissions(context)
+            .filterNot { it == Manifest.permission.POST_NOTIFICATIONS }
+
+    internal fun hasShownInitialOnboarding(context: Context): Boolean =
+        context
+            .getSharedPreferences(ONBOARDING_PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_INITIAL_ONBOARDING_SHOWN, false)
+
+    internal fun markInitialOnboardingShown(context: Context) {
+        context
+            .getSharedPreferences(ONBOARDING_PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_INITIAL_ONBOARDING_SHOWN, true)
+            .apply()
+    }
+
+    private const val ONBOARDING_PREFS_NAME = "bada.onboarding"
+    private const val KEY_INITIAL_ONBOARDING_SHOWN = "initial_onboarding_shown"
 }

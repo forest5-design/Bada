@@ -6,6 +6,8 @@
 package dev.bluehouse.bada.discovery
 
 import dev.bluehouse.bada.protocol.endpoint.EndpointInfo
+import java.net.Inet4Address
+import java.net.Inet6Address
 import java.net.InetAddress
 
 /**
@@ -47,12 +49,22 @@ public data class DiscoveredService(
     val bluetoothMacAddress: String? = null,
 ) {
     /**
-     * Convenience helper: returns the first non-loopback InetAddress, falling
-     * back to the first address overall if every reported address is a
-     * loopback. Higher layers usually want exactly this.
+     * Ordered list of dialable peer addresses, preferring routable IPv4
+     * addresses ahead of IPv6 and dropping unscoped IPv6 link-local entries
+     * (`fe80::` with `scopeId == 0`) that cannot be connected on Android or
+     * inside NATed compatibility containers.
+     */
+    public fun dialableAddresses(): List<InetAddress> = prioritizeLanAddresses(addresses)
+
+    /**
+     * Convenience helper: returns the highest-priority dialable address
+     * (preferring non-loopback IPv4), falling back to any non-loopback or
+     * first reported address if no normal dialable entry exists.
      */
     public fun primaryAddress(): InetAddress? =
-        addresses.firstOrNull { !it.isLoopbackAddress } ?: addresses.firstOrNull()
+        dialableAddresses().firstOrNull()
+            ?: addresses.firstOrNull { !it.isLoopbackAddress }
+            ?: addresses.firstOrNull()
 
     // ---------------------------------------------------------------------
     // Structural equality / hashCode — required because `endpointId` is a
@@ -109,3 +121,23 @@ public sealed class DiscoveryEvent {
         val instanceName: String,
     ) : DiscoveryEvent()
 }
+
+internal fun prioritizeLanAddresses(addresses: List<InetAddress>): List<InetAddress> =
+    addresses
+        .asSequence()
+        .filterNot { addr ->
+            addr.isLoopbackAddress ||
+                addr.isAnyLocalAddress ||
+                addr.isMulticastAddress ||
+                (addr is Inet6Address && addr.isLinkLocalAddress && addr.scopeId == 0)
+        }.distinct()
+        .sortedBy(::lanAddressPriority)
+        .toList()
+
+@Suppress("MagicNumber")
+private fun lanAddressPriority(address: InetAddress): Int =
+    when (address) {
+        is Inet4Address -> if (!address.isLinkLocalAddress) 0 else 1
+        is Inet6Address -> if (!address.isLinkLocalAddress) 2 else 3
+        else -> 4
+    }

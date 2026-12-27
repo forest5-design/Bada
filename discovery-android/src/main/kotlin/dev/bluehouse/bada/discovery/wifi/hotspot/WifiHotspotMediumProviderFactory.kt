@@ -10,6 +10,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.content.ContextCompat
+import dev.bluehouse.bada.discovery.medium.RuntimeEnvironmentDetector
 import dev.bluehouse.bada.protocol.medium.Medium
 import dev.bluehouse.bada.protocol.medium.MediumRegistry
 
@@ -64,7 +65,11 @@ public object WifiHotspotMediumProviderFactory {
         return WifiHotspotMediumProvider(
             controller = controller,
             client = client,
-            available = { hasRequiredPermissions(appContext) && (controller != null || client != null) },
+            available = {
+                !RuntimeEnvironmentDetector.isCompatibilityContainer() &&
+                    hasRequiredPermissions(appContext) &&
+                    (controller != null || client != null)
+            },
         )
     }
 

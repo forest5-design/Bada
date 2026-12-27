@@ -269,17 +269,23 @@ internal class OutboundConnectionDriver(
         // cancel() in that race would crash the peer with Broken pipe.
         onHandshakeComplete()
 
-        val shouldRunWifiDirectUpgradeLoop =
-            wifiDirectUpgradeEligible(preSecureTransport.medium) &&
-                negotiated.medium != Medium.WIFI_DIRECT
-        return if (shouldRunWifiDirectUpgradeLoop) {
+        val targetUpgradeMediums = requestedUpgradeMediums(preSecureTransport.medium)
+        val shouldRunUpgradeLoop =
+            lowBandwidthUpgradeEligible(preSecureTransport.medium, targetUpgradeMediums) &&
+                !isTargetUpgradeSatisfied(
+                    previousMedium = preSecureTransport.medium,
+                    upgradedMedium = negotiated.medium,
+                    targetMediums = targetUpgradeMediums,
+                )
+        return if (shouldRunUpgradeLoop) {
             runWifiDirectUpgradeReceiveLoop(
                 channel = negotiated.channel,
                 fsm = negotiationFsm,
                 initialWireFrames = negotiated.initialWireFrames,
                 initialMedium = negotiated.medium,
                 initialWifiFrequencyMhz = negotiated.wifiFrequencyMhz,
-                upgradeRequired = requiresWifiDirectUpgradeForBle(preSecureTransport.medium),
+                upgradeRequired = requiresUpgradeForBle(preSecureTransport.medium, targetUpgradeMediums),
+                requestedMediums = targetUpgradeMediums,
             )
         } else {
             runReceiveLoop(negotiated.channel, negotiationFsm, negotiated.initialWireFrames)
@@ -392,16 +398,20 @@ internal class OutboundConnectionDriver(
     private fun advertisedMediumsForInitialTransport(): Set<Medium> {
         val supportedMediums =
             mediumRegistry.supportedMediumsForCurrentTransport(initialTransport.medium)
+        val wifiLanClientUpgradable = isWifiLanClientUpgradeSupported()
         return when {
             initialTransport.medium == Medium.WIFI_LAN ->
                 setOf(Medium.WIFI_LAN)
-            !initialTransport.medium.isBleBased() -> supportedMediums
+            !initialTransport.medium.isBleBased() ->
+                if (wifiLanClientUpgradable) supportedMediums + Medium.WIFI_LAN else supportedMediums
             else ->
                 buildSet {
                     add(Medium.WIFI_LAN)
                     add(initialTransport.medium)
                     if (Medium.WIFI_DIRECT in supportedMediums) {
                         add(Medium.WIFI_DIRECT)
+                    } else if (Medium.BLUETOOTH in supportedMediums) {
+                        add(Medium.BLUETOOTH)
                     }
                 }
         }
@@ -412,14 +422,15 @@ internal class OutboundConnectionDriver(
         currentMedium: Medium,
     ): BandwidthNegotiation {
         val initialWireFrames = mutableListOf<OfflineFrame>()
-        val requiresWifiDirect = requiresWifiDirectUpgradeForBle(currentMedium)
+        val targetMediums = requestedUpgradeMediums(currentMedium)
+        val requiresUpgrade = requiresUpgradeForBle(currentMedium, targetMediums)
         val activeTransport =
             when (
                 val probe =
                     BandwidthUpgradeOrchestrator.receiveOfferProbe(
                         channel = channel,
                         timeoutMillis =
-                            if (requiresWifiDirect) {
+                            if (requiresUpgrade) {
                                 BLE_WIFI_DIRECT_UPGRADE_TIMEOUT_MILLIS
                             } else {
                                 BandwidthUpgradeOrchestrator.OFFER_WAIT_TIMEOUT_MILLIS
@@ -442,7 +453,10 @@ internal class OutboundConnectionDriver(
                             logger = logger,
                             staFrequencyMhz = wifiCapabilities.frequencyOrNotSet,
                         )
-                    if (requiresWifiDirect && transport.medium != Medium.WIFI_DIRECT) {
+                    if (
+                        requiresUpgrade &&
+                        !isTargetUpgradeSatisfied(currentMedium, transport.medium, targetMediums)
+                    ) {
                         return BandwidthNegotiation.Failed(
                             "Wi-Fi Direct upgrade failed after BLE pairing; " +
                                 "stayed on ${transport.medium}",
@@ -464,27 +478,75 @@ internal class OutboundConnectionDriver(
         initialTransport.medium.isBleBased() &&
             Medium.WIFI_DIRECT in mediumRegistry.supportedMediumsForCurrentTransport(initialTransport.medium)
 
-    /**
-     * The bootstrap medium is a low-bandwidth radio link that should hand
-     * payloads to Wi-Fi Direct when the receiver offers it. Covers the
-     * BLE-based initial-control mediums AND Bluetooth-Classic RFCOMM: stock
-     * GMS receivers advertise `autoUpgradeBandwidth=false` and never offer a
-     * path unprompted, so an RFCOMM bootstrap must run the same
-     * solicit-and-adopt loop as BLE or the whole payload crawls over
-     * Bluetooth (#256).
-     */
-    private fun wifiDirectUpgradeEligible(currentMedium: Medium): Boolean =
-        (currentMedium.isBleBased() || currentMedium == Medium.BLUETOOTH) &&
-            Medium.WIFI_DIRECT in mediumRegistry.supportedMediumsForCurrentTransport(currentMedium)
+    private fun isWifiLanClientUpgradeSupported(): Boolean =
+        mediumRegistry.providerFor(Medium.WIFI_LAN)?.supportsClientUpgrade() == true
 
     /**
-     * BLE-based bootstraps cannot carry FILE payloads, so for them a failed
-     * Wi-Fi Direct upgrade is fatal. RFCOMM keeps working payloads and
-     * treats every upgrade failure as "continue on Bluetooth" instead.
+     * Target upgrade mediums to solicit when bootstrapping over [currentMedium].
+     *
+     * When [Medium.WIFI_DIRECT] is supported locally, it remains the sole
+     * solicited upgrade target to preserve stock Android P2P interop. When
+     * Wi-Fi Direct is unavailable (e.g. inside HarmonyOS NEXT containers),
+     * solicit `WIFI_LAN` (when local LAN client upgrade is supported) and/or
+     * `BLUETOOTH` RFCOMM (for BLE bootstraps).
      */
-    private fun requiresWifiDirectUpgradeForBle(currentMedium: Medium): Boolean =
-        currentMedium.isBleBased() &&
-            Medium.WIFI_DIRECT in mediumRegistry.supportedMediumsForCurrentTransport(currentMedium)
+    private fun requestedUpgradeMediums(currentMedium: Medium): Set<Medium> {
+        if (!(currentMedium.isBleBased() || currentMedium == Medium.BLUETOOTH)) {
+            return emptySet()
+        }
+        val supported = mediumRegistry.supportedMediumsForCurrentTransport(currentMedium)
+        if (Medium.WIFI_DIRECT in supported) {
+            return setOf(Medium.WIFI_DIRECT)
+        }
+        return buildSet {
+            if (isWifiLanClientUpgradeSupported()) {
+                add(Medium.WIFI_LAN)
+            }
+            if (currentMedium.isBleBased() && Medium.BLUETOOTH in supported) {
+                add(Medium.BLUETOOTH)
+            }
+        }
+    }
+
+    private fun isTargetUpgradeSatisfied(
+        previousMedium: Medium,
+        upgradedMedium: Medium,
+        targetMediums: Set<Medium>,
+    ): Boolean =
+        if (Medium.WIFI_DIRECT in targetMediums) {
+            upgradedMedium == Medium.WIFI_DIRECT
+        } else {
+            upgradedMedium != previousMedium &&
+                (upgradedMedium in targetMediums || upgradedMedium.isHighBandwidthWifiMedium())
+        }
+
+    /**
+     * The bootstrap medium is a low-bandwidth radio link that should hand
+     * payloads to a higher-bandwidth medium when available.
+     */
+    private fun lowBandwidthUpgradeEligible(
+        currentMedium: Medium,
+        targetMediums: Set<Medium>,
+    ): Boolean =
+        (currentMedium.isBleBased() || currentMedium == Medium.BLUETOOTH) &&
+            targetMediums.isNotEmpty()
+
+    /**
+     * Raw BLE GATT (`Medium.BLE`) cannot carry FILE payloads, and whenever
+     * `WIFI_DIRECT` is the target for a BLE-family bootstrap a failed upgrade
+     * remains fatal. When `WIFI_DIRECT` is unavailable and the bootstrap is
+     * already `BLE_L2CAP`, falling back to the CoC stream is permitted if the
+     * peer declines `WIFI_LAN` / `BLUETOOTH`.
+     */
+    private fun requiresUpgradeForBle(
+        currentMedium: Medium,
+        targetMediums: Set<Medium>,
+    ): Boolean =
+        when {
+            !currentMedium.isBleBased() || targetMediums.isEmpty() -> false
+            Medium.WIFI_DIRECT in targetMediums -> true
+            else -> currentMedium == Medium.BLE && files.isNotEmpty()
+        }
 
     private fun publishActiveTransport(activeTransport: ActiveTransportChannel) {
         publishActiveTransport(activeTransport.medium, activeTransport.wifiFrequencyMhz)
@@ -758,7 +820,7 @@ internal class OutboundConnectionDriver(
      * (#256) — and falls back to staying on Bluetooth when the offer never
      * arrives or the adopt fails.
      */
-    @Suppress("LongMethod", "CyclomaticComplexMethod", "NestedBlockDepth", "ReturnCount")
+    @Suppress("LongMethod", "LongParameterList", "CyclomaticComplexMethod", "NestedBlockDepth", "ReturnCount")
     private suspend fun runWifiDirectUpgradeReceiveLoop(
         channel: SecureChannel,
         fsm: OutboundSharingFsm,
@@ -766,6 +828,7 @@ internal class OutboundConnectionDriver(
         initialMedium: Medium,
         initialWifiFrequencyMhz: Int?,
         upgradeRequired: Boolean,
+        requestedMediums: Set<Medium> = setOf(Medium.WIFI_DIRECT),
     ): OutboundResult {
         var activeChannel = channel
         var activeMedium = initialMedium
@@ -815,20 +878,23 @@ internal class OutboundConnectionDriver(
         // time. Stays null on paths that send no entry request (BLE).
         var upgradeRequestSentAtMillis: Long? = null
         try {
-            if (!upgradeRequired && activeMedium == Medium.BLUETOOTH) {
-                // Solicit the Wi-Fi Direct path NOW so the receiver's P2P
-                // group bring-up overlaps PKE/introduction/consent instead of
-                // delaying the first payload byte. Gated on the CURRENT medium,
-                // not the bootstrap: the post-UKEY2 offer probe may already
-                // have upgraded this session to another high-bandwidth medium
-                // (WIFI_HOTSPOT / WEB_RTC), and soliciting Wi-Fi Direct on
-                // that freshly upgraded channel would invite the receiver to
-                // tear down a working group mid-consent (#258).
+            if (!upgradeRequired && activeMedium == Medium.BLUETOOTH && requestedMediums.isNotEmpty()) {
+                // Solicit the upgrade path NOW so the receiver's group /
+                // listener bring-up overlaps PKE/introduction/consent instead
+                // of delaying the first payload byte. Gated on the CURRENT
+                // medium, not the bootstrap: the post-UKEY2 offer probe may
+                // already have upgraded this session to another high-bandwidth
+                // medium (WIFI_HOTSPOT / WEB_RTC), and soliciting an upgrade
+                // on that freshly upgraded channel would invite the receiver
+                // to tear down a working group mid-consent (#258).
                 activeChannel.sendOfflineFrame(
-                    BandwidthUpgradeFrames.upgradePathRequest(setOf(Medium.WIFI_DIRECT), wifiCapabilities),
+                    BandwidthUpgradeFrames.upgradePathRequest(requestedMediums, wifiCapabilities),
                 )
                 upgradeRequestSentAtMillis = nowMillisSource()
-                logger("medium-upgrade: requested receiver Wi-Fi Direct upgrade (bootstrap=$activeMedium)")
+                logger(
+                    "medium-upgrade: requested receiver upgrade mediums=$requestedMediums " +
+                        "(bootstrap=$activeMedium)",
+                )
             }
             while (true) {
                 if (fsm.state == OutboundSharingState.Disconnected) {
@@ -878,7 +944,7 @@ internal class OutboundConnectionDriver(
                             activeChannel,
                         )
                     }
-                    if (upgraded.medium != Medium.WIFI_DIRECT) {
+                    if (!isTargetUpgradeSatisfied(activeMedium, upgraded.medium, requestedMediums)) {
                         if (upgradeRequired) {
                             return failWifiDirectUpgrade(
                                 "Wi-Fi Direct upgrade failed after BLE pairing; stayed on ${upgraded.medium}",
@@ -887,16 +953,16 @@ internal class OutboundConnectionDriver(
                         }
                         if (upgraded.channel === activeChannel) {
                             // Pre-teardown failure: adoptWifiDirectOffer handed the
-                            // prior channel back intact — Bluetooth keeps carrying
-                            // the transfer.
+                            // prior channel back intact — Bluetooth / L2CAP keeps
+                            // carrying the transfer.
                             logger(
-                                "medium-upgrade: Wi-Fi Direct upgrade failed; " +
+                                "medium-upgrade: upgrade ($requestedMediums) failed; " +
                                     "continuing on ${upgraded.medium}",
                             )
                         } else {
                             logger(
                                 "medium-upgrade: upgrade landed on ${upgraded.medium} " +
-                                    "instead of WIFI_DIRECT; continuing",
+                                    "instead of $requestedMediums; continuing",
                             )
                         }
                     }
@@ -924,6 +990,7 @@ internal class OutboundConnectionDriver(
                                 currentWifiFrequencyMhz = activeWifiFrequencyMhz,
                                 upgradeRequired = upgradeRequired,
                                 upgradeRequestSentAtMillis = upgradeRequestSentAtMillis,
+                                requestedMediums = requestedMediums,
                             )
                         if (upgraded is PayloadChannelSelection.Failed) {
                             return failWifiDirectUpgrade(upgraded.reason, activeChannel)
@@ -1088,45 +1155,50 @@ internal class OutboundConnectionDriver(
      * request was sent — the BLE/[upgradeRequired] path, which sends its own
      * request here at ensure-time and keeps its fixed timeout).
      */
+    @Suppress("LongParameterList")
     private suspend fun ensureWifiDirectBeforePayloads(
         channel: SecureChannel,
         currentMedium: Medium,
         currentWifiFrequencyMhz: Int?,
         upgradeRequired: Boolean,
         upgradeRequestSentAtMillis: Long?,
+        requestedMediums: Set<Medium>,
     ): PayloadChannelSelection {
         // Also covers a mid-loop upgrade that landed on another Wi-Fi
-        // medium (e.g. WIFI_HOTSPOT): payloads are already off the
-        // low-bandwidth bootstrap, so don't stall soliciting Wi-Fi Direct.
-        if (currentMedium == Medium.WIFI_DIRECT ||
+        // medium (e.g. WIFI_HOTSPOT / WIFI_LAN): payloads are already off
+        // the low-bandwidth bootstrap, so don't stall soliciting again.
+        if (currentMedium.isHighBandwidthWifiMedium() ||
             !(currentMedium.isBleBased() || currentMedium == Medium.BLUETOOTH)
         ) {
             return PayloadChannelSelection.Ready(channel, currentMedium, currentWifiFrequencyMhz)
         }
-        if (upgradeRequired) {
+        if ((upgradeRequired || currentMedium.isBleBased()) &&
+            upgradeRequestSentAtMillis == null &&
+            requestedMediums.isNotEmpty()
+        ) {
             channel.sendOfflineFrame(
-                BandwidthUpgradeFrames.upgradePathRequest(setOf(Medium.WIFI_DIRECT), wifiCapabilities),
+                BandwidthUpgradeFrames.upgradePathRequest(requestedMediums, wifiCapabilities),
             )
-            logger("medium-upgrade: requested receiver Wi-Fi Direct upgrade before streaming payloads")
+            logger("medium-upgrade: requested receiver upgrade ($requestedMediums) before streaming payloads")
         }
         // Bluetooth bootstraps sent their UPGRADE_PATH_REQUEST when the
         // upgrade loop started; re-requesting here could make the receiver
         // tear down and recreate a group that is already being offered.
         val offerTimeoutMillis =
-            if (upgradeRequired) {
+            if (upgradeRequired || currentMedium.isBleBased()) {
                 BLE_WIFI_DIRECT_UPGRADE_TIMEOUT_MILLIS
             } else {
                 bluetoothOfferWaitMillis(upgradeRequestSentAtMillis)
             }
         logger(
             "medium-upgrade: waiting up to ${offerTimeoutMillis}ms for receiver " +
-                "Wi-Fi Direct offer before streaming payloads",
+                "upgrade offer ($requestedMediums) before streaming payloads",
         )
         return when (val probe = pollWifiDirectOffer(channel, offerTimeoutMillis)) {
             UpgradeOfferProbe.None ->
                 if (upgradeRequired) {
                     // A BLE bootstrap cannot carry payloads: the peer never
-                    // offered Wi-Fi Direct, so streaming here would write the
+                    // offered an upgrade, so streaming here would write the
                     // whole file into a link that drops it while we report
                     // Completed (#347).
                     PayloadChannelSelection.Failed(
@@ -1135,7 +1207,7 @@ internal class OutboundConnectionDriver(
                     )
                 } else {
                     logger(
-                        "medium-upgrade: Wi-Fi Direct upgrade was not offered before payload streaming; " +
+                        "medium-upgrade: upgrade ($requestedMediums) was not offered before payload streaming; " +
                             "continuing on $currentMedium",
                     )
                     PayloadChannelSelection.Ready(channel, currentMedium, currentWifiFrequencyMhz)
@@ -1149,7 +1221,7 @@ internal class OutboundConnectionDriver(
                 } else {
                     logger(
                         "medium-upgrade: peer sent ${probe.frame.describeFrameType()} instead of " +
-                            "a Wi-Fi Direct offer; continuing on $currentMedium",
+                            "an upgrade offer; continuing on $currentMedium",
                     )
                     PayloadChannelSelection.Ready(
                         channel = channel,
@@ -1164,6 +1236,7 @@ internal class OutboundConnectionDriver(
                     currentMedium = currentMedium,
                     offer = probe.frame,
                     upgradeRequired = upgradeRequired,
+                    requestedMediums = requestedMediums,
                 )
         }
     }
@@ -1201,6 +1274,7 @@ internal class OutboundConnectionDriver(
         currentMedium: Medium,
         offer: OfflineFrame,
         upgradeRequired: Boolean,
+        requestedMediums: Set<Medium>,
     ): PayloadChannelSelection {
         val upgraded =
             adoptWifiDirectOffer(
@@ -1208,7 +1282,7 @@ internal class OutboundConnectionDriver(
                 currentMedium = currentMedium,
                 offer = offer,
             )
-        return if (upgraded.medium == Medium.WIFI_DIRECT) {
+        return if (isTargetUpgradeSatisfied(currentMedium, upgraded.medium, requestedMediums)) {
             PayloadChannelSelection.Ready(
                 channel = upgraded.channel,
                 medium = upgraded.medium,
@@ -1649,11 +1723,20 @@ internal class OutboundConnectionDriver(
      * each chunk so a `cancel()` call still emits a CANCEL frame
      * before we close.
      */
-    @Suppress("ReturnCount") // One user-cancel exit per payload kind, plus the success return.
+    @Suppress("ReturnCount") // One user-cancel exit per payload kind, raw-BLE guard, plus success return.
     private suspend fun streamPayloadsAndComplete(channel: SecureChannel): OutboundResult {
+        if (mutableActiveMedium.value == Medium.BLE && files.isNotEmpty()) {
+            val reason =
+                "Bandwidth upgrade was required before file payload streaming over BLE GATT, " +
+                    "but no upgraded transport is active"
+            logger("fsm: $reason")
+            mutableState.value = OutboundConnectionState.Failed(reason)
+            runCatching { sendTerminalDisconnection(channel) }
+            return OutboundResult.Failed(reason)
+        }
         logger(
             "fsm: streamPayloadsAndComplete START files=${files.size} texts=${texts.size} " +
-                "totalSize=$totalSize",
+                "totalSize=$totalSize medium=${mutableActiveMedium.value}",
         )
         // Seed the rate estimator with a zero-bytes sample so the
         // first chunk write produces a non-degenerate Δt for the EMA.
@@ -1734,6 +1817,12 @@ internal class OutboundConnectionDriver(
         file: FileSource,
     ): OutboundResult? {
         val source = file.openChannel()
+        val chunkSize =
+            if (mutableActiveMedium.value.isLowBandwidthPayloadMedium()) {
+                PayloadTransferEncoder.LOW_BANDWIDTH_FILE_CHUNK_SIZE
+            } else {
+                PayloadTransferEncoder.DEFAULT_FILE_CHUNK_SIZE
+            }
         var chunkIdx = 0
         try {
             val frames =
@@ -1742,7 +1831,7 @@ internal class OutboundConnectionDriver(
                     fileName = file.name,
                     totalSize = file.size,
                     source = source,
-                    chunkSize = PayloadTransferEncoder.DEFAULT_FILE_CHUNK_SIZE,
+                    chunkSize = chunkSize,
                     lastModifiedTimestampMillis = file.lastModifiedTimestampMillis,
                     // `parent_folder` is also carried on every PayloadHeader,
                     // not just on FileMetadata. Quick Share receivers can
@@ -2210,4 +2299,13 @@ internal class OutboundConnectionDriver(
     }
 
     private fun Medium.isBleBased(): Boolean = this == Medium.BLE || this == Medium.BLE_L2CAP
+
+    private fun Medium.isLowBandwidthPayloadMedium(): Boolean =
+        this == Medium.BLUETOOTH || this == Medium.BLE_L2CAP || this == Medium.BLE
+
+    private fun Medium.isHighBandwidthWifiMedium(): Boolean =
+        this == Medium.WIFI_DIRECT ||
+            this == Medium.WIFI_LAN ||
+            this == Medium.WIFI_HOTSPOT ||
+            this == Medium.WIFI_AWARE
 }

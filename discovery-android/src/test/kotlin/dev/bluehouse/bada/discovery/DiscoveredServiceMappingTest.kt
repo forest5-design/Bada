@@ -228,6 +228,30 @@ class DiscoveredServiceMappingTest {
         assertThat(result).isNull()
     }
 
+    @Test
+    fun `TXT IPv4 record recovers routable IPv4 and prioritizes it ahead of IPv6`() {
+        val unscopedLinkLocalIpv6 = InetAddress.getByName("fe80::1234:5678")
+        val globalIpv6 = InetAddress.getByName("240e:123:456::99")
+        val expectedIpv4 = InetAddress.getByName("192.168.3.88")
+        val event =
+            NsdBrowserEvent.Resolved(
+                instanceName = "IzAxMjP8n14AAA",
+                addresses = listOf(unscopedLinkLocalIpv6, globalIpv6),
+                port = 54_328,
+                attributes =
+                    mapOf(
+                        QuickShareMdns.TXT_KEY_IPV4_ADDRESS to
+                            "192.168.3.88".toByteArray(Charsets.US_ASCII),
+                    ),
+            )
+
+        val result = newDiscovery().toDiscoveredService(event)
+
+        assertThat(result).isNotNull()
+        assertThat(result!!.primaryAddress()).isEqualTo(expectedIpv4)
+        assertThat(result.dialableAddresses()).containsExactly(expectedIpv4, globalIpv6).inOrder()
+    }
+
     private fun newDiscovery(localAddresses: Set<InetAddress> = emptySet()): Discovery =
         Discovery.forTesting(
             registrar =

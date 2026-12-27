@@ -328,7 +328,15 @@ public class Discovery internal constructor(
             )
             return null
         }
-        val addresses = event.addresses
+        val txtIpv4 = decodeTxtIpv4Address(event.attributes[QuickShareMdns.TXT_KEY_IPV4_ADDRESS])
+        val mergedAddresses =
+            buildList {
+                addAll(event.addresses)
+                if (txtIpv4 != null && txtIpv4 !in event.addresses) {
+                    add(txtIpv4)
+                }
+            }
+        val addresses = prioritizeLanAddresses(mergedAddresses).ifEmpty { mergedAddresses }
         if (addresses.isNotEmpty() && addresses.all { it.isLoopbackAddress }) {
             return null
         }
@@ -394,6 +402,27 @@ public class Discovery internal constructor(
                         ?.takeIf { BLUETOOTH_MAC_REGEX.matches(it) }
             }
         return candidate?.uppercase(java.util.Locale.ROOT)
+    }
+
+    /**
+     * Parses the dotted-quad TXT `IPv4` record published by stock Quick Share
+     * peers without performing DNS resolution. When NsdManager only surfaces an
+     * IPv6 host address (unreachable inside NATed containers like DroiTong),
+     * this recovers the peer's routable IPv4 LAN address.
+     */
+    @Suppress("MagicNumber", "ReturnCount")
+    private fun decodeTxtIpv4Address(raw: ByteArray?): InetAddress? {
+        val text = raw?.let { String(it, Charsets.US_ASCII) }?.trim() ?: return null
+        val parts = text.split('.')
+        if (parts.size != 4) return null
+        val octets = ByteArray(4)
+        for ((index, part) in parts.withIndex()) {
+            val value = part.toIntOrNull() ?: return null
+            if (value !in 0..255) return null
+            octets[index] = value.toByte()
+        }
+        val parsed = runCatching { InetAddress.getByAddress(octets) }.getOrNull() ?: return null
+        return parsed.takeUnless { it.isLoopbackAddress || it.isAnyLocalAddress || it.isMulticastAddress }
     }
 
     private fun decodeBase64Lenient(text: String): ByteArray? =
@@ -561,7 +590,9 @@ public class Discovery internal constructor(
                 cm.allNetworks
                     .asSequence()
                     .filter { network ->
-                        cm.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+                        val caps = cm.getNetworkCapabilities(network)
+                        caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true ||
+                            caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true
                     }
             return wifiNetworks
                 .mapNotNull { network -> cm.getLinkProperties(network) }

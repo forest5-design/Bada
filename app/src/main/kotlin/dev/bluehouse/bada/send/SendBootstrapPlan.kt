@@ -90,12 +90,12 @@ internal data class SendBootstrapPlan(
          * [Action.Unavailable] would render.
          */
         fun viableRoutes(peer: NearbyPeer): List<NearbyPeerRoute> =
-            listOfNotNull(
-                lanRoute(peer),
-                bluetoothRoute(peer),
-                bleL2capRoute(peer),
-                bleGattRoute(peer),
-            )
+            buildList {
+                addAll(lanRoutes(peer))
+                bluetoothRoute(peer)?.let(::add)
+                bleL2capRoute(peer)?.let(::add)
+                bleGattRoute(peer)?.let(::add)
+            }
 
         /**
          * Build a plan whose `action` targets exactly [route] for the
@@ -211,12 +211,22 @@ internal data class SendBootstrapPlan(
                 }
             }.distinct().takeIf { it.isNotEmpty() }?.joinToString(separator = "; ")
 
-        private fun lanRoute(peer: NearbyPeer): NearbyPeerRoute.Lan? =
-            peer.lanEndpoint?.takeIf { peer.endpointInfo != null }?.let { lan ->
-                lan.primaryAddress()?.let { address ->
+        private fun lanRoute(peer: NearbyPeer): NearbyPeerRoute.Lan? = lanRoutes(peer).firstOrNull()
+
+        private fun lanRoutes(peer: NearbyPeer): List<NearbyPeerRoute.Lan> {
+            val lan = peer.lanEndpoint?.takeIf { peer.endpointInfo != null } ?: return emptyList()
+            val dialable = lan.dialableAddresses()
+            if (dialable.isNotEmpty()) {
+                return dialable.map { address ->
                     NearbyPeerRoute.Lan(address = address, port = lan.port)
                 }
             }
+            return listOfNotNull(
+                lan.primaryAddress()?.let { address ->
+                    NearbyPeerRoute.Lan(address = address, port = lan.port)
+                },
+            )
+        }
 
         private fun lanRejection(peer: NearbyPeer): String {
             val lan = peer.lanEndpoint

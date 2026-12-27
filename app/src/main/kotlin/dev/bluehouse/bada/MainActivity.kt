@@ -541,8 +541,12 @@ class MainActivity : AppCompatActivity() {
         // onboarding from here.
         if (!onboardingLaunched &&
             !PermissionRequirements.allGranted(this) &&
-            !PermissionRequirements.onlyOptionalMissing(this)
+            (
+                !PermissionRequirements.onlyOptionalMissing(this) ||
+                    !PermissionRequirements.hasShownInitialOnboarding(this)
+            )
         ) {
+            PermissionRequirements.markInitialOnboardingShown(this)
             onboardingLaunched = true
             startActivity(Intent(this, PermissionsOnboardingActivity::class.java))
             return
