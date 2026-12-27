@@ -1822,6 +1822,7 @@ internal class OutboundConnectionDriver(
                 PayloadTransferEncoder.DEFAULT_FILE_CHUNK_SIZE
             }
         var chunkIdx = 0
+        var fileBytesSent = 0L
         try {
             val frames =
                 PayloadTransferEncoder.encodeFilePayload(
@@ -1849,18 +1850,41 @@ internal class OutboundConnectionDriver(
                     return userCancelDuringTransfer(channel)
                 }
                 channel.sendOfflineFrame(frame)
-                bytesSent += chunkBodySize(frame)
+                val chunkBytes = chunkBodySize(frame)
+                fileBytesSent += chunkBytes
+                bytesSent += chunkBytes
                 publishSendingProgress()
                 if (chunkIdx == 0) {
                     logger("fsm: streamOneFile first chunk written bytesSent=$bytesSent")
                 }
                 chunkIdx++
             }
-            logger("fsm: streamOneFile loop end chunks=$chunkIdx bytesSent=$bytesSent")
+            logger(
+                "fsm: streamOneFile loop end chunks=$chunkIdx " +
+                    "fileBytesSent=$fileBytesSent declaredSize=${file.size} totalBytesSent=$bytesSent",
+            )
         } finally {
             runCatching { source.close() }
         }
-        return null
+        return if (fileBytesSent != file.size) {
+            failPrematureFileEof(channel, file, fileBytesSent)
+        } else {
+            null
+        }
+    }
+
+    private suspend fun failPrematureFileEof(
+        channel: SecureChannel,
+        file: FileSource,
+        actualBytesSent: Long,
+    ): OutboundResult.Failed {
+        val reason =
+            "File '${file.name}' stream ended at $actualBytesSent bytes, " +
+                "differing from declared size ${file.size}"
+        logger("fsm: $reason")
+        mutableState.value = OutboundConnectionState.Failed(reason)
+        runCatching { sendTerminalDisconnection(channel) }
+        return OutboundResult.Failed(reason)
     }
 
     /**

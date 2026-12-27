@@ -6,7 +6,6 @@
 package dev.bluehouse.bada.send
 
 import android.content.ContentResolver
-import android.content.res.AssetFileDescriptor
 import android.database.Cursor
 import android.net.Uri
 import android.provider.DocumentsContract
@@ -15,6 +14,7 @@ import android.provider.OpenableColumns
 import android.system.Os
 import android.system.OsConstants
 import dev.bluehouse.bada.protocol.connection.FileSource
+import java.io.File
 import java.nio.channels.Channels
 import java.nio.channels.ReadableByteChannel
 import kotlin.math.absoluteValue
@@ -77,13 +77,23 @@ public class UriFileSourceFactory internal constructor(
     private val metadataReader: UriMetadataReader,
     private val channelOpener: UriChannelOpener,
     private val payloadIdGenerator: () -> Long,
+    private val streamResolver: OutboundUriStreamResolver? = null,
 ) {
-    /** Production constructor, bound to a real Android [ContentResolver]. */
-    public constructor(contentResolver: ContentResolver) : this(
-        metadataReader = ContentResolverMetadataReader(contentResolver),
+    /** Production constructor, bound to a real Android [ContentResolver] and optional cache spool directory. */
+    public constructor(
+        contentResolver: ContentResolver,
+        spoolDir: File? = null,
+    ) : this(
+        metadataReader = ContentResolverMetadataReader(contentResolver, deferSizeVerification = true),
         channelOpener = ContentResolverChannelOpener(contentResolver),
         payloadIdGenerator = ::randomPositivePayloadId,
+        streamResolver = OutboundUriStreamResolver(contentResolver, spoolRootDir = spoolDir),
     )
+
+    /** Releases any temporary spool files materialized during this send session. */
+    public fun cleanupSpoolSession() {
+        streamResolver?.cleanupSession()
+    }
 
     /**
      * Build a [FileSource] from a single content URI.
@@ -99,11 +109,20 @@ public class UriFileSourceFactory internal constructor(
      */
     public fun fromUri(uri: Uri): FileSource {
         val metadata = metadataReader.read(uri)
+        val resolvedStream = streamResolver?.resolve(uri, metadata.size)
+        val effectiveMetadata =
+            if (resolvedStream != null) {
+                metadata.copy(size = resolvedStream.size)
+            } else {
+                metadata
+            }
+        val openFn: () -> ReadableByteChannel =
+            resolvedStream?.openChannel ?: { channelOpener.open(uri) }
         return buildFileSource(
-            metadata = metadata,
+            metadata = effectiveMetadata,
             fallbackPathSegment = uri.lastPathSegment,
             payloadId = payloadIdGenerator(),
-            open = { channelOpener.open(uri) },
+            open = openFn,
         )
     }
 
@@ -249,10 +268,16 @@ public interface UriChannelOpener {
  */
 internal class ContentResolverMetadataReader(
     private val contentResolver: ContentResolver,
+    private val deferSizeVerification: Boolean = false,
 ) : UriMetadataReader {
     override fun read(uri: Uri): UriMetadata {
         val cursorMetadata = readCursorColumns(uri)
-        val size = resolveSize(uri, cursorMetadata.size)
+        val size =
+            if (deferSizeVerification) {
+                cursorMetadata.size
+            } else {
+                OutboundUriStreamResolver(contentResolver).resolve(uri, cursorMetadata.size).size
+            }
         val mime = contentResolver.getType(uri)
         return UriMetadata(
             displayName = cursorMetadata.displayName,
@@ -369,83 +394,6 @@ internal class ContentResolverMetadataReader(
         return cursor.getLong(index)
     }
 
-    @Suppress("ReturnCount")
-    private fun resolveSize(
-        uri: Uri,
-        cursorSize: Long,
-    ): Long {
-        if (cursorSize > 0L) return cursorSize
-
-        val descriptorSize = readDescriptorSize(uri)
-        if (descriptorSize > 0L) {
-            Log.e(
-                TAG,
-                "URI size resolved via descriptor uri=$uri cursorSize=$cursorSize descriptorSize=$descriptorSize",
-            )
-            return descriptorSize
-        }
-
-        // Cross-container pipe / virtual providers (e.g. HarmonyOS NEXT host
-        // storage bridged into DroiTong / EasyAbroad) can return unknown (-1)
-        // or 0 for both OpenableColumns.SIZE and fstat on a pipe FD. Drain a
-        // probe stream once to measure the true byte count so Quick Share
-        // does not announce a 0-byte payload.
-        val streamSize = readStreamSize(uri)
-        val resolvedSize =
-            when {
-                streamSize > 0L -> streamSize
-                descriptorSize >= 0L -> descriptorSize
-                cursorSize >= 0L -> cursorSize
-                else -> -1L
-            }
-        Log.e(
-            TAG,
-            "URI size resolved uri=$uri cursorSize=$cursorSize " +
-                "descriptorSize=$descriptorSize streamSize=$streamSize resolvedSize=$resolvedSize",
-        )
-        return resolvedSize
-    }
-
-    private fun readStreamSize(uri: Uri): Long =
-        runCatching {
-            contentResolver.openInputStream(uri)?.use { input ->
-                val scratch = ByteArray(STREAM_PROBE_BUFFER_BYTES)
-                var total = 0L
-                var reachedEof = false
-                while (!reachedEof && total < MAX_STREAM_PROBE_BYTES) {
-                    val read = input.read(scratch)
-                    if (read < 0) {
-                        reachedEof = true
-                    } else if (read > 0) {
-                        total += read.toLong()
-                    }
-                }
-                total
-            } ?: -1L
-        }.getOrElse { e ->
-            Log.e(TAG, "URI stream size probe failed uri=$uri: ${e.message}", e)
-            -1L
-        }
-
-    private fun readDescriptorSize(uri: Uri): Long =
-        runCatching {
-            contentResolver
-                .openAssetFileDescriptor(uri, READ_MODE)
-                ?.use(::sizeFromDescriptor)
-                ?: -1L
-        }.getOrElse { e ->
-            Log.e(TAG, "URI descriptor size fallback failed uri=$uri: ${e.message}", e)
-            -1L
-        }
-
-    private fun sizeFromDescriptor(descriptor: AssetFileDescriptor): Long {
-        val length = descriptor.length
-        if (length >= 0L) return length
-
-        val statSize = descriptor.parcelFileDescriptor.statSize
-        return if (statSize >= 0L) statSize else -1L
-    }
-
     private fun readLastModifiedSeconds(cursor: Cursor): Long {
         val index = cursor.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED)
         if (index < 0 || cursor.isNull(index)) return 0L
@@ -469,8 +417,6 @@ internal class ContentResolverMetadataReader(
     private companion object {
         const val TAG: String = "BadaOutbound"
         const val READ_MODE: String = "r"
-        private const val STREAM_PROBE_BUFFER_BYTES: Int = 64 * 1024
-        private const val MAX_STREAM_PROBE_BYTES: Long = 4L * 1024L * 1024L * 1024L
 
         val PROJECTION =
             arrayOf(

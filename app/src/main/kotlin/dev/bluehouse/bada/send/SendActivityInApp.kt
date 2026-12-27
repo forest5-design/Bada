@@ -90,6 +90,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.security.PrivateKey
 import java.security.SecureRandom
 import kotlin.math.min
@@ -262,8 +263,9 @@ public class SendActivityInApp : AppCompatActivity() {
         setContentView(binding.root)
         bugReportFlowSupport = BugReportFlowSupport.install(this)
 
-        fileSourceFactory = UriFileSourceFactory(contentResolver)
-        documentTreeFactory = DocumentTreeFileSourceFactory(contentResolver)
+        val spoolDir = File(cacheDir, OUTBOUND_SPOOL_DIR_NAME)
+        fileSourceFactory = UriFileSourceFactory(contentResolver, spoolDir)
+        documentTreeFactory = DocumentTreeFileSourceFactory(contentResolver, spoolDir)
         payloadResolver = SendPayloadResolver(fileSourceFactory, documentTreeFactory)
         // Generate the sender identity up front so the picker controller
         // can thread the endpointId into the BLE FastInitiation pulse's
@@ -396,6 +398,8 @@ public class SendActivityInApp : AppCompatActivity() {
         senderGattServer?.stop()
         senderGattServer = null
         connectionJob?.cancel()
+        if (::fileSourceFactory.isInitialized) fileSourceFactory.cleanupSpoolSession()
+        if (::documentTreeFactory.isInitialized) documentTreeFactory.cleanupSpoolSession()
         // Release NFC reader-mode when the Send screen is gone.
         tapReader?.disable()
         tapReader = null
@@ -2345,5 +2349,6 @@ public class SendActivityInApp : AppCompatActivity() {
         // ~3x density device, so the blur has plenty of source detail
         // to smooth into a soft gradient without burning memory.
         private const val BLUR_BG_TARGET_PX: Int = 720
+        private const val OUTBOUND_SPOOL_DIR_NAME: String = "outbound_spool"
     }
 }

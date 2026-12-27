@@ -9,8 +9,7 @@ import android.content.ContentResolver
 import android.net.Uri
 import android.provider.DocumentsContract
 import dev.bluehouse.bada.protocol.connection.FileSource
-import java.nio.channels.Channels
-import java.nio.channels.ReadableByteChannel
+import java.io.File
 
 /**
  * Walks a Storage Access Framework `tree://` URI (delivered by
@@ -62,12 +61,22 @@ import java.nio.channels.ReadableByteChannel
 public class DocumentTreeFileSourceFactory internal constructor(
     private val contentResolver: ContentResolver,
     private val payloadIdGenerator: () -> Long,
+    private val streamResolver: OutboundUriStreamResolver = OutboundUriStreamResolver(contentResolver),
 ) {
-    /** Production constructor wired against a real Android [ContentResolver]. */
-    public constructor(contentResolver: ContentResolver) : this(
+    /** Production constructor wired against a real Android [ContentResolver] and optional cache spool directory. */
+    public constructor(
+        contentResolver: ContentResolver,
+        spoolDir: File? = null,
+    ) : this(
         contentResolver = contentResolver,
         payloadIdGenerator = UriFileSourceFactory::randomPositivePayloadId,
+        streamResolver = OutboundUriStreamResolver(contentResolver, spoolRootDir = spoolDir),
     )
+
+    /** Releases any temporary spool files materialized during this folder send session. */
+    public fun cleanupSpoolSession() {
+        streamResolver.cleanupSession()
+    }
 
     /**
      * Traverse the tree under [treeUri] and emit one [FileSource] per
@@ -233,7 +242,8 @@ public class DocumentTreeFileSourceFactory internal constructor(
         parentRelativePath: String,
     ): FileSource {
         val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, node.documentId)
-        val coercedSize = node.size.coerceAtLeast(0L)
+        val resolved = streamResolver.resolve(docUri, node.size)
+        val coercedSize = resolved.size.coerceAtLeast(0L)
         return FileSource(
             name = node.displayName,
             size = coercedSize,
@@ -241,12 +251,7 @@ public class DocumentTreeFileSourceFactory internal constructor(
             lastModifiedTimestampMillis = node.lastModifiedMillis,
             payloadId = payloadIdGenerator(),
             parentFolder = parentRelativePath,
-            open = {
-                val stream =
-                    contentResolver.openInputStream(docUri)
-                        ?: error("ContentResolver returned null InputStream for $docUri")
-                Channels.newChannel(stream) as ReadableByteChannel
-            },
+            open = resolved.openChannel,
         )
     }
 

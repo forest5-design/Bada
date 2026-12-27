@@ -2734,6 +2734,56 @@ class OutboundConnectionTest {
             }
         }
 
+    @Test
+    fun `premature file stream EOF surfaces Failed on sender instead of false Completed`() =
+        runBlocking {
+            withTimeout(WALLCLOCK_TIMEOUT_MS) {
+                val (client, server) = connectedSocketPair()
+                val factory = InMemoryFactory()
+                val actualBytes = ByteArray(2_735) { (it and 0x7F).toByte() }
+                val mismatchedFile =
+                    FileSource(
+                        name = "moving-photo.jpg",
+                        size = 3_555L,
+                        mimeType = "image/jpeg",
+                        payloadId = 0x6203L,
+                        open = { Channels.newChannel(ByteArrayInputStream(actualBytes)) },
+                    )
+                val outbound =
+                    OutboundConnection(
+                        transport = client.asConnectedTransport(Medium.WIFI_LAN),
+                        secureRandom = SecureRandom("outbound-premature-eof".toByteArray()),
+                    )
+                val inbound =
+                    InboundConnection(
+                        transport = server.asConnectedTransport(Medium.WIFI_LAN),
+                        secureRandom = SecureRandom("inbound-premature-eof".toByteArray()),
+                    )
+
+                coroutineScope {
+                    val outboundJob = async { outbound.run(listOf(mismatchedFile)) }
+                    val inboundJob = async { inbound.run(factory) }
+
+                    val consentJob =
+                        launch {
+                            inbound.state.first { it is InboundConnectionState.WaitingForUserConsent }
+                            inbound.submitUserConsent(accepted = true)
+                        }
+
+                    val outboundResult = outboundJob.await()
+                    val inboundResult = inboundJob.await()
+
+                    assertThat(outboundResult).isInstanceOf(OutboundResult.Failed::class.java)
+                    assertThat((outboundResult as OutboundResult.Failed).reason)
+                        .contains("stream ended at 2735 bytes, differing from declared size 3555")
+                    assertThat(outbound.state.value).isInstanceOf(OutboundConnectionState.Failed::class.java)
+                    assertThat(inboundResult).isInstanceOf(InboundResult.Failed::class.java)
+
+                    consentJob.cancel()
+                }
+            }
+        }
+
     /**
      * Whether [OutboundConnectionState] is one of the four terminal
      * variants. Hoisted to a helper so test predicates do not trip
