@@ -2746,6 +2746,7 @@ class OutboundConnectionTest {
                         name = "moving-photo.jpg",
                         size = 3_555L,
                         mimeType = "image/jpeg",
+                        lastModifiedTimestampMillis = 0L,
                         payloadId = 0x6203L,
                         open = { Channels.newChannel(ByteArrayInputStream(actualBytes)) },
                     )
