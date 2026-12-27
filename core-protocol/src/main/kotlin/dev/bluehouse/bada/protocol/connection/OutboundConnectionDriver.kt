@@ -893,7 +893,7 @@ internal class OutboundConnectionDriver(
                 )
                 upgradeRequestSentAtMillis = nowMillisSource()
                 logger(
-                    "medium-upgrade: requested receiver upgrade mediums=$requestedMediums " +
+                    "medium-upgrade: requested receiver ${requestedMediums.describeUpgradeTarget()} upgrade " +
                         "(bootstrap=$activeMedium)",
                 )
             }
@@ -1171,12 +1171,13 @@ internal class OutboundConnectionDriver(
         if (!currentMedium.isLowBandwidthBootstrap()) {
             return PayloadChannelSelection.Ready(channel, currentMedium, currentWifiFrequencyMhz)
         }
+        val upgradeLabel = requestedMediums.describeUpgradeTarget()
         val preferEnsureSolicit = upgradeRequired || currentMedium.isBleBased()
         if (preferEnsureSolicit && upgradeRequestSentAtMillis == null && requestedMediums.isNotEmpty()) {
             channel.sendOfflineFrame(
                 BandwidthUpgradeFrames.upgradePathRequest(requestedMediums, wifiCapabilities),
             )
-            logger("medium-upgrade: requested receiver upgrade ($requestedMediums) before streaming payloads")
+            logger("medium-upgrade: requested receiver $upgradeLabel upgrade before streaming payloads")
         }
         // Bluetooth bootstraps sent their UPGRADE_PATH_REQUEST when the
         // upgrade loop started; re-requesting here could make the receiver
@@ -1189,7 +1190,7 @@ internal class OutboundConnectionDriver(
             }
         logger(
             "medium-upgrade: waiting up to ${offerTimeoutMillis}ms for receiver " +
-                "upgrade offer ($requestedMediums) before streaming payloads",
+                "$upgradeLabel offer before streaming payloads",
         )
         return when (val probe = pollWifiDirectOffer(channel, offerTimeoutMillis)) {
             UpgradeOfferProbe.None ->
@@ -1204,7 +1205,7 @@ internal class OutboundConnectionDriver(
                     )
                 } else {
                     logger(
-                        "medium-upgrade: upgrade ($requestedMediums) was not offered before payload streaming; " +
+                        "medium-upgrade: $upgradeLabel upgrade was not offered before payload streaming; " +
                             "continuing on $currentMedium",
                     )
                     PayloadChannelSelection.Ready(channel, currentMedium, currentWifiFrequencyMhz)
@@ -2294,6 +2295,9 @@ internal class OutboundConnectionDriver(
             val reason: String,
         ) : PayloadChannelSelection
     }
+
+    private fun Set<Medium>.describeUpgradeTarget(): String =
+        if (this == setOf(Medium.WIFI_DIRECT)) "Wi-Fi Direct" else joinToString(prefix = "[", postfix = "]")
 
     private fun Medium.isBleBased(): Boolean = this == Medium.BLE || this == Medium.BLE_L2CAP
 
